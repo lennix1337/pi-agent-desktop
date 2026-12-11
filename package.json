@@ -1,6 +1,6 @@
 {
   "name": "@lennix1337/pi-agent-desktop",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Computer use for the Pi coding agent: see and control native Windows, macOS and Linux apps (click, type, read, screenshot) through the OS accessibility tree, powered by vercel-labs/agent-desktop.",
   "scripts": {
     "check": "tsc --noEmit",
