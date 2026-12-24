@@ -55,6 +55,14 @@ export function normalizeRect(rect: Rect): Bounds | undefined {
   return { x: rect.x, y: rect.y, width, height };
 }
 
+/** How a window screenshot lies over its window: pixels per unit of the window (more than 1 where the system captures more than one per point) and where it
+ * starts, since Windows gives windows invisible borders at the sides and below and leaves them out. Undefined when they do not fit: the window changed size. */
+export function overlay(window: { width: number; height: number }, image: { width: number; height: number }): { density: number; x: number; y: number } | undefined {
+  const density = Math.max(1, image.width / window.width);
+  const x = (window.width - image.width / density) / 2, y = window.height - image.height / density - x;
+  return x <= 32 && Math.abs(y) <= 32 ? { density, x, y: Math.max(0, y) } : undefined;
+}
+
 /** Validate screenshot options; returns an error message or undefined if valid. */
 export function validateScreenshotOptions(opts?: ScreenshotOptions): string | undefined {
   if (!opts) return undefined;
@@ -149,9 +157,9 @@ export function processScreenshot(pngBuffer: Buffer, opts?: ScreenshotOptions, r
   const format = opts?.format ?? 'png';
   const cropRect = resolvedCrop ?? (opts?.rect ? normalizeRect(opts.rect) : undefined);
   const hasScale = opts?.scale !== undefined && opts.scale < 1;
-  const hasMaxWidth = opts?.maxWidth !== undefined;
-  if (!cropRect && !hasScale && !hasMaxWidth && format === 'png') {
-    const dims = readPngDimensions(pngBuffer);
+  const dims = readPngDimensions(pngBuffer);
+  const tooWide = opts?.maxWidth !== undefined && (!dims || dims.width > opts.maxWidth);
+  if (!cropRect && !hasScale && !tooWide && format === 'png') {
     return { buffer: pngBuffer, mimeType: 'image/png', width: dims?.width ?? 0, height: dims?.height ?? 0 };
   }
 
