@@ -1,10 +1,11 @@
 import { createContext, runInContext, type Context } from 'node:vm';
 import { binaryPath, execute, OBSERVE, page, plan, run, type Params, type Result, type Runner } from './cli.ts';
-import type { ScreenshotOptions } from './image.ts';
+import { imageOrigin, type ScreenshotOptions } from './image.ts';
 
 /** One `exec` call: the body of an async JavaScript function run with the desktop helpers. */
 export interface CellParams {
   code?: string;
+  host?: string;
   headed?: boolean;
   nonIntrusive?: boolean;
   noScreenshot?: boolean;
@@ -20,13 +21,16 @@ const KEY_NAMES: Record<string, string> = { ' ': 'space', '\n': 'return', '\t': 
 
 class CellError extends Error {}
 
-/** Variables a cell assigns without let/const live here until the session ends. */
-let context: Context | undefined;
+/** Variables a cell assigns without let/const live here until the session ends, apart for each PC: a window id of one means nothing, or another window, on the next. */
+const contexts = new Map<string, Context>();
+
+/** The last screenshot of each whole window, so that a point read in it lands where the reader saw it. */
+const shown = new Map<string, NonNullable<Result['whole']>>();
 
 /** The output of the last cell, kept so that reading the rest of it never runs the code a second time. */
 let last: { code: string; output: string } | undefined;
 
-export function resetCells(): void { context = undefined; last = undefined; }
+export function resetCells(): void { contexts.clear(); shown.clear(); last = undefined; }
 
 const READS_ON = ', which reads on in this output and runs nothing';
 
@@ -43,16 +47,18 @@ function readOn(p: CellParams, offset: number): Result {
 }
 
 function failure(value: unknown): string {
-  const err = (value as { error?: unknown }).error;
-  const e = typeof err === 'object' && err ? err as { code?: string; message?: string } : { message: String(err ?? 'failed') };
-  const hint = (value as { hint?: string }).hint;
-  return [e.code, e.message].filter(Boolean).join(': ') + (hint ? ` (${hint})` : '');
+  const { error: err, stderr } = value as { error?: unknown; stderr?: string };
+  const e = typeof err === 'object' && err ? err as { code?: string; message?: string; suggestion?: string; disposition?: { delivery?: string } } : { message: String(err ?? (stderr || 'failed')) };
+  const hint = (value as { hint?: string }).hint ?? e.suggestion;
+  return [e.code, e.disposition?.delivery, e.message].filter(Boolean).join(': ') + (hint ? ` (${hint})` : '');
 }
 
 export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runner = run, bin = binaryPath()): Promise<Result> {
   if (p.offset) return readOn(p, p.offset);
   if (!p.code?.trim()) return refused('exec needs code: the body of an async JavaScript function.');
-  context ??= createContext({});
+  const host = p.host ?? '';
+  const context = contexts.get(host) ?? createContext({});
+  contexts.set(host, context);
   const ctx = context as Record<string, unknown>;
   const seconds = Math.min(Math.max(p.timeout ?? 30, 1), 300);
   const deadline = Date.now() + seconds * 1000;
@@ -67,6 +73,8 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
     return c;
   };
 
+  const keep = (r: Result, id: string) => { image = r.image; imageMimeType = r.imageMimeType; if (r.whole) shown.set(`${host} ${id}`, r.whole); };
+
   /** Runs one agent-desktop command; throws on refusal or failure so the cell stops at the first error. */
   const step = async (command: string, args: unknown[], record: boolean, extra?: Partial<Params>, windowBounds?: Win['bounds']): Promise<unknown> => {
     if (closed) throw new CellError('this cell already ended; its later desktop calls are refused');
@@ -80,7 +88,7 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
     if (!observe) { acted = true; shotAfterAct = false; }
     if (record) steps.push(`${command} ${strArgs.join(' ')}`.trim() + (r.isError ? ' FAILED' : ''));
     if (r.isError) throw new CellError(`${command} failed: ${failure(r.value)}`);
-    if (r.image) { image = r.image; imageMimeType = r.imageMimeType; if (acted) shotAfterAct = true; }
+    if (r.image) { keep(r, strArgs[strArgs.indexOf('--window-id') + 1]); if (acted) shotAfterAct = true; }
     const v = r.value as { data?: unknown };
     return v && typeof v === 'object' && 'data' in v ? v.data : v;
   };
@@ -90,7 +98,12 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
     return w;
   };
   const target = () => ctx.W ? ['--window-id', current().id] : [];
-  const point = (x: number, y: number) => { const b = current().bounds; return [Math.round(b.x + x), Math.round(b.y + y)]; };
+  /** From pixels of the last screenshot of W to pixels of W. */
+  const inside = (x: number, y: number) => {
+    const { id, bounds } = current(), shot = shown.get(`${host} ${id}`);
+    const origin = shot ? imageOrigin(bounds, shot) : { x: 0, y: 0 }, scale = shot?.scale ?? 1;
+    return [Math.round(x / scale + origin.x), Math.round(y / scale + origin.y)];
+  };
 
   Object.assign(ctx, {
     console: { log: (...a: unknown[]) => { logs.push(a.map(show).join(' ')); } },
@@ -121,14 +134,15 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
       steps.push(`keys ${JSON.stringify(text)} (${[...text].length} presses)`);
     },
     at: async (x: number, y: number) => {
-      const [X, Y] = point(x, y);
+      if (!p.headed) return call('mouse-click', ['--window-id', current().id, `--window-xy=${inside(x, y)}`]);
+      const b = current().bounds, [X, Y] = inside(x, y);
       await call('focus-window', ['--window-id', current().id]);
-      return call('mouse-click', [`--xy=${X},${Y}`]);
+      return call('mouse-click', [`--xy=${b.x + X},${b.y + Y}`]);
     },
     wheel: async (dy: number, x?: number, y?: number) => {
       const b = current().bounds;
-      const [X, Y] = point(x ?? b.width / 2, y ?? b.height / 2);
-      return call('mouse-wheel', [`--x=${X}`, `--y=${Y}`, `--dy=${dy}`]);
+      const [X, Y] = inside(x ?? 0, y ?? 0);
+      return call('mouse-wheel', [`--x=${b.x + (x === undefined ? Math.round(b.width / 2) : X)}`, `--y=${b.y + (y === undefined ? Math.round(b.height / 2) : Y)}`, `--dy=${dy}`]);
     },
     shot: async (opts?: ScreenshotOptions) => {
       const merged = opts || p.screenshot ? { ...p.screenshot, ...opts } : undefined;
@@ -152,7 +166,7 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
   // Code still running past the timeout looks helpers up in its own context: dropping that context
   // leaves it with this ended cell's helpers, which refuse, instead of the next cell's.
   if (live) {
-    if (context === ctx) context = undefined;
+    if (contexts.get(host) === context) contexts.delete(host);
     logs.push('note: the code was still running at the timeout, so the cell variables were dropped and it cannot act later');
   }
   // Calls the cell started but never awaited still finish here, so the answer lists every effect.
@@ -165,7 +179,7 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
   const w = ctx.W as Win | undefined;
   if (acted && !shotAfterAct && !p.noScreenshot && w?.id) {
     const after = await execute({ command: 'screenshot', args: ['--window-id', w.id], screenshot: p.screenshot, nonIntrusive: p.nonIntrusive }, undefined, runner, bin, w.bounds);
-    if (after.image) { image = after.image; imageMimeType = after.imageMimeType; steps.push(`screenshot --window-id ${w.id} (after)`); }
+    if (after.image) { keep(after, w.id); steps.push(`screenshot --window-id ${w.id} (after)`); }
   }
   const lines = [...logs];
   if (ret !== undefined) lines.push(`=> ${show(ret)}`);

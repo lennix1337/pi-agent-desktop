@@ -21,7 +21,7 @@ test('plan defaults to status and passes args verbatim', () => {
 });
 
 test('plan refuses unknown commands, batch/session and smuggled flags', () => {
-  for (const command of ['batch', 'session', 'cursor-overlay', 'rm']) assert.ok('error' in plan({ command }), command);
+  for (const command of ['batch', 'session', 'cursor-overlay', 'sandbox', 'mcp', 'rm']) assert.ok('error' in plan({ command }), command);
   assert.ok('error' in plan({ command: 'click', args: ['@e1', '--headed'] }));
   assert.ok('error' in plan({ command: 'snapshot', args: ['--debug'] }));
 });
@@ -29,10 +29,12 @@ test('plan refuses unknown commands, batch/session and smuggled flags', () => {
 test('physical commands require headed, which appends --headed', () => {
   assert.ok('error' in plan({ command: 'mouse-click', args: ['10', '10'] }));
   assert.deepEqual(plan({ command: 'mouse-click', args: ['10', '10'], headed: true }), { argv: ['mouse-click', '10', '10', '--headed'] });
+  // A point of a window is pressed like a ref, without the pointer.
+  assert.deepEqual(plan({ command: 'mouse-click', args: ['--window-id', 'w-1', '--window-xy=5,6'] }), { argv: ['mouse-click', '--window-id', 'w-1', '--window-xy=5,6'] });
 });
 
 test('a point is accepted as --xy or --x/--y on every pointer command', () => {
-  // agent-desktop 1.0.2 takes --x/--y on mouse-wheel and --xy elsewhere; the agent should not need to know which.
+  // agent-desktop takes --x/--y on mouse-wheel and --xy elsewhere; the agent should not need to know which.
   assert.deepEqual(plan({ command: 'mouse-wheel', args: ['--xy', '1323,1043', '--dy', '-6'], headed: true }),
     { argv: ['mouse-wheel', '--x', '1323', '--y', '1043', '--dy', '-6', '--headed'] });
   assert.deepEqual(plan({ command: 'mouse-click', args: ['--x', '899', '--y', '1113'], headed: true }),

@@ -1,16 +1,22 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { platform } from 'node:os';
 import { Type } from 'typebox';
-import { COMMANDS, execute } from './cli.ts';
+import { COMMANDS, execute, type Result } from './cli.ts';
 import { runCell } from './exec.ts';
+import { remote } from './remote.ts';
+
+/** Models reduce wider images anyway. at() maps the point back. */
+const REMOTE_SHOT = { maxWidth: 1568 };
 
 export default function extension(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'desktop', label: 'Desktop',
-    description: 'Native desktop apps (Windows/macOS/Linux) through vercel-labs/agent-desktop and the OS accessibility tree. Multi-step work: command "exec" with code, an async JS cell whose helpers are win(app, title?) (sets W), snap(), find(), click(ref), type(ref, text), keys(text), press(combo), at(x, y) and wheel(dy) (window-screenshot pixels, need headed), shot(), sleep(ms), ad(command, ...args); values assigned without let/const persist between cells, and an acting cell returns a screenshot of W. One command: snapshot (--app X, -i for refs), click/type/press on an @ref, list-windows, screenshot... Observing commands change nothing; acting ones drive real apps the user may be using, so act only on what the task names. Default delivery is semantic and headless; headed: true moves the real cursor/keyboard and is required by physical input (mouse-*, drag, hover, double-click, key-down/up, at, wheel). Read the pi-agent-desktop skill first.',
+    description: 'Native desktop apps (Windows/macOS/Linux) through vercel-labs/agent-desktop and the OS accessibility tree. Multi-step work: command "exec" with code, an async JS cell whose helpers are win(app, title?) (sets W), snap(), find(), click(ref), type(ref, text), keys(text), press(combo), at(x, y) (pixels of the last window screenshot), wheel(dy) (needs headed), shot(), sleep(ms), ad(command, ...args); values assigned without let/const persist between cells, and an acting cell returns a screenshot of W. One command: snapshot (--app X, -i for refs), click/type/press on an @ref, list-windows, screenshot... Observing commands change nothing; acting ones drive real apps the user may be using, so act only on what the task names. Default delivery is semantic and headless; headed: true moves the real cursor/keyboard and is required by physical input (mouse-*, drag, hover, double-click, wheel) and by keys to a window that is not in front. host runs all of it on another PC. Read the pi-agent-desktop skill first.',
     parameters: Type.Object({
       command: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['exec', ...COMMANDS], description: 'exec (run code) or one agent-desktop subcommand; default status.' })),
       code: Type.Optional(Type.String({ maxLength: 65536, description: 'exec: body of an async JavaScript function using the helpers; return a value to see it.' })),
-      args: Type.Optional(Type.Array(Type.String({ maxLength: 32768 }), { maxItems: 64, description: 'Arguments after the subcommand, e.g. ["--app","notepad.exe","-i"] or ["@e3"]. Run without a shell. Never include credentials without task authority.' })),
+      host: Type.Optional(Type.String({ minLength: 1, maxLength: 255, description: 'SSH name of a Windows PC with someone signed in: act on its screen instead of this machine\'s.' })),
+      args: Type.Optional(Type.Array(Type.String({ maxLength: 32768 }), { maxItems: 64, description: 'Arguments after the subcommand, e.g. ["--app","notepad.exe","-i"] or ["@s8f3k2p9:e3"]. Run without a shell. Never include credentials without task authority.' })),
       headed: Type.Optional(Type.Boolean({ description: 'Physical input: real cursor/keyboard and focus changes.' })),
       nonIntrusive: Type.Optional(Type.Boolean({ description: 'Opt-in: refuse headed input, focus-stealing commands (focus-window, focus, launch --activate, minimize/maximize/restore) so the user screen is not disturbed.' })),
       noScreenshot: Type.Optional(Type.Boolean({ description: 'exec: skip the automatic post-action screenshot of W.' })),
@@ -36,7 +42,12 @@ export default function extension(pi: ExtensionAPI) {
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50000, description: 'Characters returned; default 12000.' })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal) {
-      const result = params.command === 'exec' ? await runCell(params, signal) : await execute(params, signal);
+      const cell = params.command === 'exec', there = params.host ? remote(params.host) : undefined;
+      if (there && (cell || params.verify || params.command === 'screenshot')) params = { ...params, screenshot: { ...REMOTE_SHOT, ...params.screenshot } };
+      let result: Result, note: string | undefined;
+      try { result = await (cell ? runCell : execute)(params, signal, there?.run, there && ''); } finally { note = await there?.close(); }
+      if (result.isError && !there && platform() === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) note = 'this machine has no screen; to use the one of a Windows PC reached by SSH, pass host';
+      if (note) result.text += `\nnote: ${note}`;
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: result.text }];
       if (result.image) content.push({ type: 'image', mimeType: result.imageMimeType ?? 'image/png', data: result.image });
       return { content, details: result.value, isError: result.isError };

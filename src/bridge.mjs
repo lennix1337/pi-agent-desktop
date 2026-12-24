@@ -1,73 +1,110 @@
-// Runs on the Windows PC being controlled, with no install beyond agent-desktop. An SSH login there has no windows to see, so the first
-// call starts this same file as a task inside the signed-in user's session, and the calls after it reach that copy through a named pipe.
+// Runs on the Windows PC being controlled, where nothing but Node.js has to be installed. An SSH login there sees no windows, so `relay`,
+// the end of the SSH connection, starts this same file as a task inside the signed-in user's session, and `serve` runs the commands there.
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 
 const IDLE_MS = 15 * 60_000;
-
-function binary() {
-  const name = join('agent-desktop', 'bin', `agent-desktop-win32-${process.arch}.exe`);
-  const found = [process.env.PI_AGENT_DESKTOP_BIN, join(homedir(), '.pi', 'agent', 'npm', 'node_modules', name), join(process.env.APPDATA ?? '', 'npm', 'node_modules', name)].find(p => p && existsSync(p));
-  if (!found) throw new Error('agent-desktop is not installed on this PC: npm install -g agent-desktop');
-  return found;
-}
+const ROOT = join(process.env.LOCALAPPDATA ?? tmpdir(), 'pi-agent-desktop');
+const pipe = id => `\\\\.\\pipe\\pi-agent-desktop-${id}`;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** One agent-desktop command. `png` is the position of the argument that names the caller's screenshot file. */
-function perform({ args, png }) {
+function perform(exe, { args, png }, signal) {
   const dir = png >= 0 ? mkdtempSync(join(tmpdir(), 'pi-agent-desktop-')) : undefined, shot = dir && join(dir, 'shot.png');
   return new Promise(resolve => {
-    execFile(binary(), shot ? args.with(png, shot) : args, { maxBuffer: 64 << 20, windowsHide: true, timeout: 120_000 }, (error, stdout, stderr) => resolve({
+    const env = { ...process.env, AGENT_DESKTOP_HOME: join(ROOT, 'state') };
+    execFile(exe, shot ? args.with(png, shot) : args, { signal, env, maxBuffer: 64 << 20, windowsHide: true, timeout: 120_000 }, (error, stdout, stderr) => resolve({
       code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr: stderr || (error && !stdout ? error.message : ''),
       image: shot && existsSync(shot) ? readFileSync(shot, 'base64') : undefined,
-    }));
+    })).stdin.end();
   }).finally(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
 }
 
-/** Resolves with the first line a socket sends. */
-const line = socket => new Promise((resolve, reject) => {
-  let text = '';
-  socket.setEncoding('utf8').on('data', part => { text += part; if (part.includes('\n')) resolve(text); }).on('error', reject).on('close', () => reject(new Error('the desktop bridge closed before it answered')));
-});
-
-export function serve(pipe) {
+/** The bridge: answers every request line of every connection, and leaves after a quiet while. A second copy cannot take the pipe and exits. */
+function serve(id, exe) {
   const idle = setTimeout(() => process.exit(0), IDLE_MS);
-  createServer(async socket => {
-    idle.refresh();
-    try { socket.end(`${JSON.stringify(await perform(JSON.parse(await line(socket))))}\n`); }
-    catch (error) { if (!socket.destroyed) socket.end(`${JSON.stringify({ code: 1, stdout: '', stderr: error.message })}\n`); }
-  }).listen(pipe);
+  createServer(socket => {
+    const gone = new AbortController();
+    socket.on('error', () => {}).on('close', () => gone.abort());
+    createInterface({ input: socket }).on('line', async line => {
+      idle.refresh();
+      const { key, ...request } = JSON.parse(line);
+      const answer = await perform(exe, request, gone.signal).catch(error => ({ code: 1, stdout: '', stderr: error.message }));
+      if (!socket.destroyed) socket.write(`${JSON.stringify({ key, ...answer })}\n`);
+    });
+  }).listen(pipe(id));
 }
 
-async function ask(pipe, request) {
-  const socket = connect(pipe), answer = line(socket);
-  socket.on('connect', () => socket.write(`${request}\n`));
-  try { return await answer; } finally { socket.destroy(); }
+const tasks = async (...filters) => {
+  const args = filters.flatMap(f => ['/fi', f]);
+  const out = await new Promise(resolve => execFile('tasklist', [...args, '/fo', 'csv', '/nh'], { windowsHide: true, timeout: 5_000 }, (_error, stdout) => resolve(stdout)));
+  return [...out.matchAll(/^"[^"]*","\d+","([^"]*)","(\d+)"/gm)].map(m => ({ name: m[1], session: m[2] }));
+};
+
+/** What the state of the user's Windows session takes away. The columns of tasklist are the same in every language; its words are not. */
+async function session() {
+  const [[mine], locks] = await Promise.all([tasks('imagename eq sihost.exe', `username eq ${process.env.USERNAME}`), tasks('imagename eq LogonUI.exe')]);
+  if (!mine) return { signedOut: true };
+  if (locks.some(l => l.session === mine.session)) return { note: 'the screen of that PC is locked: screenshots and physical input do not work until someone unlocks it, and other actions may fail' };
+  if (!mine.name) return { note: 'the desktop session of that PC is disconnected (remote desktop closed): screenshots and physical input do not work until someone reconnects, and other actions may fail' };
+  return {};
 }
 
-function start(pipe, source) {
-  const dir = join(process.env.LOCALAPPDATA, 'pi-agent-desktop'), file = join(dir, 'bridge.mjs'), task = `pi-agent-desktop-${process.pid}`;
+function install(id, source, bytes) {
+  // Folders of earlier versions; one still in use stays until the next version comes.
+  if (existsSync(ROOT)) for (const old of readdirSync(ROOT)) if (old !== id && old !== 'state') try { rmSync(join(ROOT, old), { recursive: true, force: true }); } catch {}
+  const dir = join(ROOT, id), exe = join(dir, 'agent-desktop.exe'), partial = `${exe}.${process.pid}`;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(file, source);
-  const quiet = { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true };
-  execFileSync('schtasks', ['/create', '/f', '/tn', task, '/sc', 'once', '/st', '00:00', '/it', '/tr', `conhost.exe --headless "${process.execPath}" "${file}" ${pipe}`], quiet);
+  writeFileSync(join(dir, 'bridge.mjs'), source);
+  writeFileSync(partial, bytes);
+  try { renameSync(partial, exe); } catch (error) { rmSync(partial, { force: true }); if (!existsSync(exe)) throw error; }
+}
+
+/** Starts the bridge in the signed-in user's session. The task is only the way in: it is deleted at once and the bridge lives on. */
+function start(id) {
+  const task = `pi-agent-desktop-${process.pid}`, quiet = { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true };
+  execFileSync('schtasks', ['/create', '/f', '/tn', task, '/sc', 'once', '/st', '00:00', '/it', '/tr', `conhost.exe --headless "${process.execPath}" "${join(ROOT, id, 'bridge.mjs')}"`], quiet);
   try { execFileSync('schtasks', ['/run', '/tn', task], quiet); } finally { execFileSync('schtasks', ['/delete', '/f', '/tn', task], quiet); }
 }
 
-/** Runs one request in the signed-in user's session, starting the bridge there when it is not up, and prints the answer. */
-export async function relay(pipe, source, request) {
-  let started = 0;
-  for (;;) {
-    try { process.stdout.write(await ask(pipe, request)); return; }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      if (!started) { started = Date.now(); start(pipe, source); }
-      if (Date.now() - started > 20_000) throw new Error('no bridge after 20 s: is someone signed in on that PC?');
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+const open = id => new Promise((resolve, reject) => { const socket = connect(pipe(id), () => resolve(socket)).on('error', reject); });
+
+async function reach(id, state) {
+  for (let started = 0; ; await sleep(50)) {
+    try { return await open(id); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!started) { started = Date.now(); start(id); }
+    const waited = Date.now() - started;
+    if (waited > 3_000 && (await state).signedOut) throw new Error(`nobody is signed in to Windows there as ${process.env.USERNAME}, so there is no screen to use. Someone has to sign in at the PC or by remote desktop; SSH cannot`);
+    if (waited > 20_000) throw new Error('someone is signed in, but the helper did not start in their session in 20 s (Windows does not start such tasks on battery power)');
   }
 }
 
-if (process.argv[2]?.startsWith('\\\\.\\pipe\\')) serve(process.argv[2]);
+/** The end of the SSH connection. `lines` are the lines the caller sends: first who it is, then one command each. */
+export async function relay(lines) {
+  const say = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+  try {
+    if (process.platform !== 'win32') throw new Error(`it runs ${process.platform}, and only a Windows PC can be used this way`);
+    const { id, sums } = JSON.parse((await lines.next()).value);
+    const state = session();
+    if (!existsSync(join(ROOT, id, 'agent-desktop.exe'))) {
+      say({ need: process.arch });
+      const bytes = Buffer.from((await lines.next()).value, 'base64');
+      if (createHash('sha256').update(bytes).digest('hex') !== sums[process.arch]) throw new Error('the agent-desktop program arrived damaged; call again');
+      install(id, Buffer.from(import.meta.url.split(',')[1], 'base64'), bytes);
+    }
+    const socket = await reach(id, state);
+    // Whole lines, so that the note never lands inside a long answer.
+    createInterface({ input: socket }).on('line', line => process.stdout.write(`${line}\n`)).on('close', () => process.exit(0));
+    say({ ready: true });
+    state.then(({ note }) => say({ note: note ?? null }));
+    for await (const line of lines) socket.write(`${line}\n`);
+    process.exit(0);
+  } catch (error) { process.stdout.write(`${JSON.stringify({ fatal: error.message })}\n`, () => process.exit(0)); }
+}
+
+if (basename(process.argv[1] ?? '') === 'bridge.mjs') serve(basename(dirname(process.argv[1])), join(dirname(process.argv[1]), 'agent-desktop.exe'));

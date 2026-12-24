@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const cases = [
   ['allow-list', '!COMMANDS.includes(command)', 'false', 'plan refuses unknown commands'],
-  ['headed', 'PHYSICAL.has(command) && !p.headed', 'false', 'physical commands require headed'],
+  ['headed', 'PHYSICAL.has(command) && !p.headed && !inWindow', 'false', 'physical commands require headed'],
   ['headed-flag', "args.includes('--headed')", 'false', 'plan refuses unknown commands'],
   ['debug-flag', "args.includes('--debug')", 'false', 'plan refuses unknown commands'],
   ['page-offset', 'text.slice(offset, offset + limit)', 'text.slice(0, limit)', 'page truncates'],
@@ -22,6 +22,7 @@ const cases = [
   ['cell-closed', "if (closed) throw", 'if (false) throw', 'past its timeout', 'exec'],
   ['cell-headed-observe', 'headed: observe ? undefined : p.headed', 'headed: p.headed', 'acting cell comes back', 'exec'],
   ['cell-refusal', "if ('error' in planned) throw", "if (false) throw", 'only when headed', 'exec'],
+  ['cell-host', "p.host ?? ''", "''", 'chosen on one PC', 'exec'],
   ['cell-after-shot', 'if (acted && !shotAfterAct && !p.noScreenshot && w?.id)', 'if (false)', 'acting cell comes back', 'exec'],
   ['cell-offset-reads', 'if (p.offset) return readOn(p, p.offset);', '', 'offset reads on', 'exec'],
   ['cell-offset-other-code', 'if (p.code?.trim() && p.code !== last.code)', 'if (false)', 'offset without a matching', 'exec'],

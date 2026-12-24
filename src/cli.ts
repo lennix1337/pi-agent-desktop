@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir, platform, arch } from 'node:os';
 import { dirname, join } from 'node:path';
-import { processScreenshot, readPngDimensions, validateScreenshotOptions, type Bounds, type ScreenshotOptions } from './image.ts';
+import { imageOrigin, processScreenshot, readPngDimensions, validateScreenshotOptions, type Bounds, type ScreenshotOptions } from './image.ts';
 
 /** Commands that only observe. Everything else changes desktop state. */
 export const OBSERVE = new Set([
@@ -11,10 +11,8 @@ export const OBSERVE = new Set([
   'list-surfaces', 'list-notifications', 'clipboard-get', 'wait', 'status', 'permissions', 'version', 'skills', 'trace',
 ]);
 
-/** Commands that need physical input (cursor/keyboard focus side effects). */
-export const PHYSICAL = new Set([
-  'double-click', 'triple-click', 'hover', 'drag', 'mouse-move', 'mouse-click', 'mouse-down', 'mouse-up', 'mouse-wheel', 'key-down', 'key-up',
-]);
+/** Commands that need physical input (cursor/keyboard focus side effects). Held input (key-down, mouse-down...) is left out: agent-desktop always refuses it. */
+export const PHYSICAL = new Set(['double-click', 'triple-click', 'hover', 'drag', 'mouse-move', 'mouse-click', 'mouse-wheel']);
 
 export const ACT = new Set([
   'click', 'right-click', 'type', 'set-value', 'clear', 'focus', 'select', 'toggle', 'check', 'uncheck', 'expand', 'collapse',
@@ -39,7 +37,8 @@ export interface Params {
   verify?: string;
   screenshot?: ScreenshotOptions;
 }
-export interface Result { value: unknown; text: string; image?: string; imageMimeType?: 'image/png' | 'image/jpeg'; isError: boolean }
+/** `whole` is there when the image is not cropped: its size as captured, and how much it was reduced after that. */
+export interface Result { value: unknown; text: string; image?: string; imageMimeType?: 'image/png' | 'image/jpeg'; whole?: { width: number; height: number; scale: number }; isError: boolean }
 export type Runner = (bin: string, args: string[], signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 export function binaryPath(): string {
@@ -55,15 +54,19 @@ export function binaryPath(): string {
   return bin;
 }
 
+/** agent-desktop refuses to keep refs in a folder that other accounts can read, and its default one, at the top of the Windows profile, takes on
+ * whatever access another program grants there. A folder it creates by itself stays private. */
+const STATE = platform() === 'win32' && process.env.LOCALAPPDATA ? { AGENT_DESKTOP_HOME: join(process.env.LOCALAPPDATA, 'pi-agent-desktop', 'state') } : {};
+
 export const run: Runner = (bin, args, signal) => new Promise(resolve => {
-  execFile(bin, args, { signal, maxBuffer: 64 << 20, windowsHide: true, timeout: 120_000 }, (err, stdout, stderr) => {
+  execFile(bin, args, { signal, env: { ...STATE, ...process.env }, maxBuffer: 64 << 20, windowsHide: true, timeout: 120_000 }, (err, stdout, stderr) => {
     const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
     resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : '')) });
-  });
+  }).stdin?.end();
 });
 
 /** Pointer commands that take one point as `--xy X,Y`; mouse-wheel alone takes `--x X --y Y`. */
-const XY_POINT = new Set(['mouse-click', 'mouse-move', 'mouse-down', 'mouse-up', 'hover']);
+const XY_POINT = new Set(['mouse-click', 'mouse-move', 'hover']);
 
 /** Accept either point form on every pointer command and hand agent-desktop the one it parses. */
 function pointArgs(command: string, args: string[]): string[] {
@@ -91,7 +94,9 @@ export function plan(p: Params): { error: string } | { argv: string[] } {
     if (INTRUSIVE.has(command)) return { error: `${command} changes window focus or layout; refused in nonIntrusive mode.` };
     if (command === 'launch' && args.includes('--activate')) return { error: 'launch --activate steals focus; omit --activate in nonIntrusive mode.' };
   }
-  if (PHYSICAL.has(command) && !p.headed) return { error: `${command} moves the real cursor/keyboard; set headed: true only when the task needs physical input.` };
+  // A click on a point of a window goes to the element there, without the pointer; agent-desktop itself refuses a screen point without --headed.
+  const inWindow = command === 'mouse-click' && args.some(a => a.split('=')[0] === '--window-xy');
+  if (PHYSICAL.has(command) && !p.headed && !inWindow) return { error: `${command} moves the real cursor/keyboard; set headed: true only when the task needs physical input.` };
   if (p.verify !== undefined && OBSERVE.has(command)) return { error: 'verify attaches a screenshot after an action; observing commands need none.' };
   if (p.screenshot !== undefined) {
     if (command !== 'screenshot' && p.verify === undefined) {
@@ -122,6 +127,13 @@ export function page(text: string, offset = 0, limit = 12000, how = ''): string 
   const slice = text.slice(offset, offset + limit);
   const next = offset + slice.length;
   return next < text.length ? `${slice}\n[truncated: ${text.length} chars; repeat with offset ${next}${how}]` : slice;
+}
+
+interface TreeNode { name?: string; native_id?: unknown; children?: TreeNode[]; [field: string]: unknown }
+
+/** Leaves out what a snapshot says twice: the role in the system's language, the actions that go with a role, and the program's id of a node that has a name. */
+function lean({ role_description: _role, available_actions: _actions, native_id, children, ...node }: TreeNode): TreeNode {
+  return { ...node, ...(!node.name && native_id ? { native_id } : {}), ...(children ? { children: children.map(lean) } : {}) };
 }
 
 function argFlagValue(args: string[], flag: string): string | undefined {
@@ -166,14 +178,14 @@ async function resolveRefCrop(
   if (!winBounds || winBounds.width <= 0 || winBounds.height <= 0) {
     return el;
   }
-  const dims = readPngDimensions(pngBuffer);
-  const scaleX = dims && dims.width > 0 ? dims.width / winBounds.width : 1;
-  const scaleY = dims && dims.height > 0 ? dims.height / winBounds.height : 1;
+  const dims = readPngDimensions(pngBuffer) ?? winBounds, origin = imageOrigin(winBounds, dims);
+  // Larger than the window only where the system captures more than one pixel per point.
+  const scale = Math.max(1, dims.width / winBounds.width);
   return {
-    x: (el.x - winBounds.x) * scaleX,
-    y: (el.y - winBounds.y) * scaleY,
-    width: el.width * scaleX,
-    height: el.height * scaleY,
+    x: (el.x - winBounds.x) * scale - origin.x,
+    y: (el.y - winBounds.y) * scale - origin.y,
+    width: el.width * scale,
+    height: el.height * scale,
   };
 }
 
@@ -191,6 +203,8 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
     let value: unknown;
     try { value = JSON.parse(out.stdout); } catch { value = { ok: out.code === 0, stdout: out.stdout.trim(), stderr: out.stderr.trim() }; }
     let ok = out.code === 0 && (value as { ok?: unknown }).ok !== false;
+    const seen = argv[0] === 'snapshot' ? (value as { data?: { tree?: TreeNode } }).data : undefined;
+    if (seen?.tree) seen.tree = lean(seen.tree);
     let rawImage = shot && existsSync(shot) ? readFileSync(shot) : undefined;
     if (ok && p.verify) {
       dir ??= mkdtempSync(join(tmpdir(), 'pi-agent-desktop-'));
@@ -199,8 +213,9 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
       if (existsSync(after)) rawImage = readFileSync(after);
     }
     let image: string | undefined;
-    let imageMimeType: 'image/png' | 'image/jpeg' | undefined;
+    let imageMimeType: 'image/png' | 'image/jpeg' | undefined, whole: Result['whole'];
     if (rawImage) {
+      const size = readPngDimensions(rawImage);
       if (p.screenshot) {
         try {
           const resolvedCrop = p.screenshot.ref
@@ -209,6 +224,7 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
           const processed = processScreenshot(rawImage, p.screenshot, resolvedCrop);
           image = processed.buffer.toString('base64');
           imageMimeType = processed.mimeType;
+          if (size && !p.screenshot.ref && !p.screenshot.rect) whole = { ...size, scale: processed.width / size.width };
         } catch (err) {
           ok = false;
           const message = err instanceof Error ? err.message : String(err);
@@ -216,6 +232,7 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
         }
       } else {
         image = rawImage.toString('base64');
+        whole = size && { ...size, scale: 1 };
       }
     }
     const rejected = !ok ? UNEXPECTED_ARG.exec(String((value as { error?: { message?: unknown } }).error?.message ?? ''))?.[1] : undefined;
@@ -227,7 +244,7 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
     const timedOut = argv[0] === 'snapshot' && (value as { error?: { code?: string } }).error?.code === 'TIMEOUT';
     if (timedOut) (value as Record<string, unknown>).hint = SNAPSHOT_TIMEOUT_HINT;
     const text = page(typeof value === 'string' ? value : JSON.stringify(value), p.offset, p.limit);
-    return { value, text, image, imageMimeType, isError: !ok };
+    return { value, text, image, imageMimeType, whole, isError: !ok };
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }

@@ -48,19 +48,39 @@ test('win picks an app window by name prefix and title, and keys/press go to it'
   assert.match(r.text, /keys "Ab:" \(3 presses\)/);
 });
 
-test('at clicks a point of the window screenshot in desktop coordinates, only when headed', async () => {
-  const refused = desktop();
-  const r1 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20)' }, undefined, refused.runner, 'bin');
-  assert.equal(r1.isError, true);
-  assert.match(r1.text, /mouse-click refused, not run: .*headed/);
-  assert.ok(!refused.names().includes('mouse-click'));
-
+test('at clicks a point of the last screenshot inside the window, and moves the real pointer only when headed', async () => {
+  // Windows leaves the invisible borders, 7 px at the sides and below, out of the image, which is then halved.
+  const shots = (d: ReturnType<typeof desktop>): Runner => async (bin, args) => {
+    const out = await d.runner(bin, args);
+    if (args[0] === 'screenshot') writeFileSync(args.at(-1)!, PNG.sync.write(new PNG({ width: 986, height: 793 })));
+    return out;
+  };
   const d = desktop();
-  const r2 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20)', headed: true }, undefined, d.runner, 'bin');
-  assert.equal(r2.isError, false, r2.text);
-  assert.deepEqual(d.calls.find(c => c[0] === 'focus-window'), ['focus-window', '--window-id', 'w-3', '--headed']);
+  const r1 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20); await shot({ scale: 0.5 }); await at(10, 20)' }, undefined, shots(d), 'bin');
+  assert.equal(r1.isError, false, r1.text);
+  assert.deepEqual(d.calls.filter(c => c[0] === 'mouse-click'), [['mouse-click', '--window-id', 'w-3', '--window-xy=10,20'], ['mouse-click', '--window-id', 'w-3', '--window-xy=27,40']]);
+  assert.ok(!d.names().includes('focus-window'));
+
+  const refused = desktop();
+  const r2 = await runCell({ code: 'await win("brave", "slack"); await wheel(3)' }, undefined, refused.runner, 'bin');
+  assert.match(r2.text, /mouse-wheel refused, not run: .*headed/);
+  assert.ok(!refused.names().includes('mouse-wheel'));
+
+  resetCells();
+  const h = desktop();
+  const r3 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20)', headed: true }, undefined, h.runner, 'bin');
+  assert.equal(r3.isError, false, r3.text);
+  assert.deepEqual(h.calls.find(c => c[0] === 'focus-window'), ['focus-window', '--window-id', 'w-3', '--headed']);
   // A negative coordinate stays one token: --xy=-90,30, as the binary requires.
-  assert.deepEqual(d.calls.find(c => c[0] === 'mouse-click'), ['mouse-click', '--xy=-90,30', '--headed']);
+  assert.deepEqual(h.calls.find(c => c[0] === 'mouse-click'), ['mouse-click', '--xy=-90,30', '--headed']);
+});
+
+test('a window chosen on one PC is never the target on another', async () => {
+  const d = desktop();
+  await runCell({ code: 'await win("brave")' }, undefined, d.runner, 'bin');
+  const r = await runCell({ code: 'await press("tab")', host: 'other' }, undefined, d.runner, 'bin');
+  assert.match(r.text, /no window selected/);
+  assert.deepEqual(d.names(), ['list-windows']);
 });
 
 test('an acting cell comes back with a screenshot of its window; an observing one does not', async () => {
