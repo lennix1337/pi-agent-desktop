@@ -29,11 +29,13 @@ function perform(exe, { args, png }, signal) {
 function serve(id, exe) {
   const idle = setTimeout(() => process.exit(0), IDLE_MS);
   createServer(socket => {
+    idle.refresh();
     const gone = new AbortController();
     socket.on('error', () => {}).on('close', () => gone.abort());
     createInterface({ input: socket }).on('line', async line => {
-      idle.refresh();
-      const { key, ...request } = JSON.parse(line);
+      let key, request;
+      // A request cut by a lost connection is not one, and must not take the bridge away from the other callers.
+      try { ({ key, ...request } = JSON.parse(line)); } catch { return; }
       const answer = await perform(exe, request, gone.signal).catch(error => ({ code: 1, stdout: '', stderr: error.message }));
       if (!socket.destroyed) socket.write(`${JSON.stringify({ key, ...answer })}\n`);
     });
@@ -55,9 +57,10 @@ async function session() {
   return {};
 }
 
-function install(id, source, bytes) {
-  // Folders of earlier versions; one still in use stays until the next version comes.
-  if (existsSync(ROOT)) for (const old of readdirSync(ROOT)) if (old !== id && old !== 'state') try { rmSync(join(ROOT, old), { recursive: true, force: true }); } catch {}
+async function install(id, source, bytes) {
+  // Folders of other versions, but not of one whose bridge still answers: a session that has not reloaded yet works through it.
+  if (existsSync(ROOT)) for (const other of readdirSync(ROOT)) if (other !== id && other !== 'state')
+    await open(other).then(socket => socket.destroy(), () => rmSync(join(ROOT, other), { recursive: true, force: true })).catch(() => {});
   const dir = join(ROOT, id), exe = join(dir, 'agent-desktop.exe'), partial = `${exe}.${process.pid}`;
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'bridge.mjs'), source);
@@ -77,9 +80,11 @@ const open = id => new Promise((resolve, reject) => { const socket = connect(pip
 async function reach(id, state) {
   for (let started = 0; ; await sleep(50)) {
     try { return await open(id); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (!started) { started = Date.now(); start(id); }
+    let refused;
+    if (!started) { started = Date.now(); try { start(id); } catch (error) { refused = error; } }
     const waited = Date.now() - started;
-    if (waited > 3_000 && (await state).signedOut) throw new Error(`nobody is signed in to Windows there as ${process.env.USERNAME}, so there is no screen to use. Someone has to sign in at the PC or by remote desktop; SSH cannot`);
+    if ((refused || waited > 3_000) && (await state).signedOut) throw new Error(`nobody is signed in to Windows there as ${process.env.USERNAME}, so there is no screen to use. Someone has to sign in at the PC or by remote desktop; SSH cannot`);
+    if (refused) throw refused;
     if (waited > 20_000) throw new Error('someone is signed in, but the helper did not start in their session in 20 s (Windows does not start such tasks on battery power)');
   }
 }
@@ -95,7 +100,7 @@ export async function relay(lines) {
       say({ need: process.arch });
       const bytes = Buffer.from((await lines.next()).value, 'base64');
       if (createHash('sha256').update(bytes).digest('hex') !== sums[process.arch]) throw new Error('the agent-desktop program arrived damaged; call again');
-      install(id, Buffer.from(import.meta.url.split(',')[1], 'base64'), bytes);
+      await install(id, Buffer.from(import.meta.url.split(',')[1], 'base64'), bytes);
     }
     const socket = await reach(id, state);
     // Whole lines, so that the note never lands inside a long answer.

@@ -55,10 +55,14 @@ function dial(host: string) {
   createInterface({ input: ssh.stdout }).on('line', line => {
     let message: Message;
     // What the login shell prints, or an answer cut by a lost connection.
-    try { message = JSON.parse(line); } catch { return; }
+    try { message = JSON.parse(line) ?? {}; } catch { return; }
     clearTimeout(first);
     if (message.fatal) end(message.fatal);
-    else if (message.need) send(readFileSync(file(message.need), 'base64'));
+    else if (message.need) {
+      let program: string;
+      try { program = readFileSync(file(message.need), 'base64'); } catch { return end(`agent-desktop has no program for its Node.js (${message.need}); that PC needs the 64-bit one`); }
+      send(program);
+    }
     else if (message.ready) opened();
     else if (message.note !== undefined) noted(message.note ?? undefined);
     else waiting.get(message.key!)?.(message);

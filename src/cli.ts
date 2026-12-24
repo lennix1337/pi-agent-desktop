@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir, platform, arch } from 'node:os';
 import { dirname, join } from 'node:path';
-import { imageOrigin, processScreenshot, readPngDimensions, validateScreenshotOptions, type Bounds, type ScreenshotOptions } from './image.ts';
+import { normalizeRect, overlay, processScreenshot, readPngDimensions, validateScreenshotOptions, type Bounds, type ScreenshotOptions } from './image.ts';
 
 /** Commands that only observe. Everything else changes desktop state. */
 export const OBSERVE = new Set([
@@ -29,6 +29,7 @@ export const COMMANDS = [...OBSERVE, ...ACT, ...PHYSICAL];
 
 export interface Params {
   command?: string;
+  host?: string;
   args?: string[];
   headed?: boolean;
   nonIntrusive?: boolean;
@@ -37,8 +38,7 @@ export interface Params {
   verify?: string;
   screenshot?: ScreenshotOptions;
 }
-/** `whole` is there when the image is not cropped: its size as captured, and how much it was reduced after that. */
-export interface Result { value: unknown; text: string; image?: string; imageMimeType?: 'image/png' | 'image/jpeg'; whole?: { width: number; height: number; scale: number }; isError: boolean }
+export interface Result { value: unknown; text: string; image?: string; imageMimeType?: 'image/png' | 'image/jpeg'; isError: boolean }
 export type Runner = (bin: string, args: string[], signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 export function binaryPath(): string {
@@ -64,6 +64,11 @@ export const run: Runner = (bin, args, signal) => new Promise(resolve => {
     resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : '')) });
   }).stdin?.end();
 });
+
+/** The last screenshot of each whole window, by PC and window id: its size as captured, and how much it was reduced after that. A point or a rect read in it
+ * lands where the reader saw it. */
+export const shown = new Map<string, { width: number; height: number; scale: number }>();
+export const shownKey = (host: string | undefined, window: string) => `${host ?? ''} ${window}`;
 
 /** Pointer commands that take one point as `--xy X,Y`; mouse-wheel alone takes `--x X --y Y`. */
 const XY_POINT = new Set(['mouse-click', 'mouse-move', 'hover']);
@@ -105,6 +110,7 @@ export function plan(p: Params): { error: string } | { argv: string[] } {
     const shotErr = validateScreenshotOptions(p.screenshot);
     if (shotErr) return { error: shotErr };
   }
+  if (args.includes('--stdin')) return { error: '--stdin would read an empty input here and erase the field; pass the text as an argument.' };
   if (args.includes('--debug')) return { error: '--debug writes files beside the binary; not supported here.' };
   return { argv: [command, ...args, ...(p.headed ? ['--headed'] : [])] };
 }
@@ -152,7 +158,6 @@ async function resolveRefCrop(
   signal: AbortSignal | undefined,
   runner: Runner,
   bin: string,
-  knownWindowBounds?: Bounds,
 ): Promise<Bounds> {
   const getOut = await runner(bin, ['get', ref, '--property', 'bounds'], signal);
   let parsed: { ok?: boolean; data?: { value?: Bounds }; error?: { message?: string } };
@@ -162,10 +167,10 @@ async function resolveRefCrop(
     throw new Error(parsed?.error?.message ?? `could not resolve bounds for ${ref}`);
   }
 
-  let winBounds = knownWindowBounds;
+  let winBounds: Bounds | undefined;
   const targetWinId = verifyId ?? argFlagValue(args, '--window-id');
   const targetApp = argFlagValue(args, '--app');
-  if (!winBounds && (targetWinId || targetApp)) {
+  if (targetWinId || targetApp) {
     const listArgs = targetApp ? ['list-windows', '--app', targetApp] : ['list-windows'];
     const listOut = await runner(bin, listArgs, signal);
     try {
@@ -178,22 +183,22 @@ async function resolveRefCrop(
   if (!winBounds || winBounds.width <= 0 || winBounds.height <= 0) {
     return el;
   }
-  const dims = readPngDimensions(pngBuffer) ?? winBounds, origin = imageOrigin(winBounds, dims);
-  // Larger than the window only where the system captures more than one pixel per point.
-  const scale = Math.max(1, dims.width / winBounds.width);
+  const fit = overlay(winBounds, readPngDimensions(pngBuffer) ?? winBounds);
+  if (!fit) throw new Error('the image does not fit the window: it changed size, or the app has several and needs --window-id');
   return {
-    x: (el.x - winBounds.x) * scale - origin.x,
-    y: (el.y - winBounds.y) * scale - origin.y,
-    width: el.width * scale,
-    height: el.height * scale,
+    x: (el.x - winBounds.x - fit.x) * fit.density,
+    y: (el.y - winBounds.y - fit.y) * fit.density,
+    width: el.width * fit.density,
+    height: el.height * fit.density,
   };
 }
 
-export async function execute(p: Params, signal?: AbortSignal, runner: Runner = run, bin = binaryPath(), windowBounds?: Bounds): Promise<Result> {
+export async function execute(p: Params, signal?: AbortSignal, runner: Runner = run, bin = binaryPath()): Promise<Result> {
   const planned = plan(p);
   if ('error' in planned) return { value: { ok: false, error: planned.error }, text: JSON.stringify({ ok: false, error: planned.error }), isError: true };
   let argv = planned.argv, shot: string | undefined, dir: string | undefined;
-  if (argv[0] === 'screenshot' && !(p.args ?? []).some(a => !a.startsWith('-') && /\.png$/i.test(a))) {
+  const named = (p.args ?? []).find(a => !a.startsWith('-') && /\.png$/i.test(a));
+  if (argv[0] === 'screenshot' && !named) {
     dir = mkdtempSync(join(tmpdir(), 'pi-agent-desktop-'));
     shot = join(dir, 'shot.png');
     argv = [...argv, shot];
@@ -203,8 +208,10 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
     let value: unknown;
     try { value = JSON.parse(out.stdout); } catch { value = { ok: out.code === 0, stdout: out.stdout.trim(), stderr: out.stderr.trim() }; }
     let ok = out.code === 0 && (value as { ok?: unknown }).ok !== false;
-    const seen = argv[0] === 'snapshot' ? (value as { data?: { tree?: TreeNode } }).data : undefined;
-    if (seen?.tree) seen.tree = lean(seen.tree);
+    const data = (value as { data?: { tree?: TreeNode; path?: string } }).data;
+    if (argv[0] === 'snapshot' && data?.tree) data.tree = lean(data.tree);
+    // The path agent-desktop answers with is, unless the caller chose one here, a temporary file that is gone by the time anyone reads this.
+    if (argv[0] === 'screenshot' && data) data.path = named;
     let rawImage = shot && existsSync(shot) ? readFileSync(shot) : undefined;
     if (ok && p.verify) {
       dir ??= mkdtempSync(join(tmpdir(), 'pi-agent-desktop-'));
@@ -213,18 +220,20 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
       if (existsSync(after)) rawImage = readFileSync(after);
     }
     let image: string | undefined;
-    let imageMimeType: 'image/png' | 'image/jpeg' | undefined, whole: Result['whole'];
+    let imageMimeType: 'image/png' | 'image/jpeg' | undefined;
     if (rawImage) {
-      const size = readPngDimensions(rawImage);
+      const size = readPngDimensions(rawImage), id = p.verify ?? argFlagValue(argv, '--window-id'), key = id && shownKey(p.host, id);
+      let scale = 1;
       if (p.screenshot) {
         try {
+          const rect = p.screenshot.rect && normalizeRect(p.screenshot.rect), k = (key && shown.get(key)?.scale) || 1;
           const resolvedCrop = p.screenshot.ref
-            ? await resolveRefCrop(p.screenshot.ref, rawImage, p.args ?? [], p.verify, signal, runner, bin, windowBounds)
-            : undefined;
+            ? await resolveRefCrop(p.screenshot.ref, rawImage, p.args ?? [], p.verify, signal, runner, bin)
+            : rect && { x: rect.x / k, y: rect.y / k, width: rect.width / k, height: rect.height / k };
           const processed = processScreenshot(rawImage, p.screenshot, resolvedCrop);
           image = processed.buffer.toString('base64');
           imageMimeType = processed.mimeType;
-          if (size && !p.screenshot.ref && !p.screenshot.rect) whole = { ...size, scale: processed.width / size.width };
+          if (size) scale = processed.width / size.width;
         } catch (err) {
           ok = false;
           const message = err instanceof Error ? err.message : String(err);
@@ -232,8 +241,8 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
         }
       } else {
         image = rawImage.toString('base64');
-        whole = size && { ...size, scale: 1 };
       }
+      if (size && key && ok && !p.screenshot?.ref && !p.screenshot?.rect) shown.set(key, { ...size, scale });
     }
     const rejected = !ok ? UNEXPECTED_ARG.exec(String((value as { error?: { message?: unknown } }).error?.message ?? ''))?.[1] : undefined;
     if (rejected && (value as { error?: { code?: string } }).error?.code === 'INVALID_ARGS') {
@@ -244,7 +253,7 @@ export async function execute(p: Params, signal?: AbortSignal, runner: Runner = 
     const timedOut = argv[0] === 'snapshot' && (value as { error?: { code?: string } }).error?.code === 'TIMEOUT';
     if (timedOut) (value as Record<string, unknown>).hint = SNAPSHOT_TIMEOUT_HINT;
     const text = page(typeof value === 'string' ? value : JSON.stringify(value), p.offset, p.limit);
-    return { value, text, image, imageMimeType, whole, isError: !ok };
+    return { value, text, image, imageMimeType, isError: !ok };
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }

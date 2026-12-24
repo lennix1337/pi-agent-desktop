@@ -47,7 +47,7 @@ Measured from a server on another network: 1.2 s for the first call ever, 0.25 s
 - Opt-in **`nonIntrusive: true`** (default `false`): refuses `headed: true`, focus-stealing commands (`focus-window`, `focus`, `minimize`, `maximize`, `restore`, `open-system-surface`), and `launch --activate` so the user's screen is never disturbed. Occluded (unfocused/behind) windows are still captured via `--window-id`; minimized windows cannot be captured without restoring them.
 - Opt-in **`screenshot` options** (default off — full window PNG unchanged): `{ ref, padding, rect: { x, y, w, h }, maxWidth, scale, format: "png" | "jpeg", quality }` on `screenshot`, `verify`, or `exec` (`shot(opts)` and post-action screenshots) to crop to an element or rect, downscale, and/or re-encode as JPEG.
 - Opt-in **`noScreenshot: true`** (default `false`): in `exec` cells, skips the automatic post-action screenshot of `W`.
-- Commands run without a shell; `batch`, `session`, `cursor-overlay`, `sandbox`, `mcp` and `--debug` are not exposed.
+- Commands run without a shell; `batch`, `session`, `cursor-overlay`, `sandbox`, `mcp`, `--debug` and `--stdin` are not exposed.
 - On Windows the refs are kept in `%LOCALAPPDATA%\pi-agent-desktop\state` (or `AGENT_DESKTOP_HOME`), readable only by the user: agent-desktop refuses a folder that other accounts can read, and its default one in the user profile picks up access that other programs grant.
 - macOS: grant Accessibility (and Screen Recording for screenshots) to the terminal that runs Pi.
 

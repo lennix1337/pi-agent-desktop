@@ -24,6 +24,8 @@ test('plan refuses unknown commands, batch/session and smuggled flags', () => {
   for (const command of ['batch', 'session', 'cursor-overlay', 'sandbox', 'mcp', 'rm']) assert.ok('error' in plan({ command }), command);
   assert.ok('error' in plan({ command: 'click', args: ['@e1', '--headed'] }));
   assert.ok('error' in plan({ command: 'snapshot', args: ['--debug'] }));
+  // The tool sends no input, so agent-desktop would write an empty text over what the field has.
+  assert.ok('error' in plan({ command: 'set-value', args: ['@e1', '--stdin'] }));
 });
 
 test('physical commands require headed, which appends --headed', () => {

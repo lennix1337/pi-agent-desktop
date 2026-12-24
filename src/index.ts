@@ -31,7 +31,7 @@ export default function extension(pi: ExtensionAPI) {
           h: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
           width: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
           height: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
-        }, { additionalProperties: false, description: 'Crop to explicit {x,y,w,h} (or width/height) relative to the window.' })),
+        }, { additionalProperties: false, description: 'Crop to {x,y,w,h} (or width/height), in pixels of the last screenshot of that window.' })),
         maxWidth: Type.Optional(Type.Integer({ minimum: 1, description: 'Downscale proportionally if width exceeds maxWidth.' })),
         scale: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: 1, description: 'Downscale factor in (0, 1].' })),
         format: Type.Optional(Type.Unsafe<'png' | 'jpeg'>({ type: 'string', enum: ['png', 'jpeg'], description: 'Output image format (default png).' })),

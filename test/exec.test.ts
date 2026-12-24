@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
 import { PNG } from 'pngjs';
-import type { Runner } from '../src/cli.ts';
+import { execute, type Runner } from '../src/cli.ts';
 import { resetCells, runCell } from '../src/exec.ts';
 import { readPngDimensions } from '../src/image.ts';
 
@@ -49,17 +49,26 @@ test('win picks an app window by name prefix and title, and keys/press go to it'
 });
 
 test('at clicks a point of the last screenshot inside the window, and moves the real pointer only when headed', async () => {
-  // Windows leaves the invisible borders, 7 px at the sides and below, out of the image, which is then halved.
-  const shots = (d: ReturnType<typeof desktop>): Runner => async (bin, args) => {
+  // Windows leaves the invisible borders, 7 px at the sides and below, out of the image.
+  const shots = (d: ReturnType<typeof desktop>, width = 986, height = 793): Runner => async (bin, args) => {
     const out = await d.runner(bin, args);
-    if (args[0] === 'screenshot') writeFileSync(args.at(-1)!, PNG.sync.write(new PNG({ width: 986, height: 793 })));
+    if (args[0] === 'screenshot') writeFileSync(args.at(-1)!, PNG.sync.write(new PNG({ width, height })));
     return out;
   };
   const d = desktop();
-  const r1 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20); await shot({ scale: 0.5 }); await at(10, 20)' }, undefined, shots(d), 'bin');
+  // The image comes from the cell, reduced or not, or from a single command.
+  await runCell({ code: 'await win("brave", "slack"); await shot(); await at(10, 20); await shot({ scale: 0.5 }); await at(10, 20)' }, undefined, shots(d), 'bin');
+  await execute({ command: 'screenshot', args: ['--window-id=w-3'], screenshot: { scale: 0.25 } }, undefined, shots(d), 'bin');
+  const r1 = await runCell({ code: 'await at(10, 20)' }, undefined, shots(d), 'bin');
   assert.equal(r1.isError, false, r1.text);
-  assert.deepEqual(d.calls.filter(c => c[0] === 'mouse-click'), [['mouse-click', '--window-id', 'w-3', '--window-xy=10,20'], ['mouse-click', '--window-id', 'w-3', '--window-xy=27,40']]);
+  assert.deepEqual(d.calls.filter(c => c[0] === 'mouse-click').map(c => c.slice(1)), ['17,20', '27,40', '47,80'].map(p => ['--window-id', 'w-3', `--window-xy=${p}`]));
   assert.ok(!d.names().includes('focus-window'));
+
+  // A point of an image that no longer fits the window, or of none, would press something else.
+  const moved = desktop();
+  const late = await runCell({ code: 'await win("brave", "slack"); await shot(); await at(10, 20)' }, undefined, shots(moved, 600, 500), 'bin');
+  assert.match(late.text, /changed size since its last screenshot/);
+  assert.ok(!moved.names().includes('mouse-click'));
 
   const refused = desktop();
   const r2 = await runCell({ code: 'await win("brave", "slack"); await wheel(3)' }, undefined, refused.runner, 'bin');
@@ -68,7 +77,7 @@ test('at clicks a point of the last screenshot inside the window, and moves the 
 
   resetCells();
   const h = desktop();
-  const r3 = await runCell({ code: 'await win("brave", "slack"); await at(10, 20)', headed: true }, undefined, h.runner, 'bin');
+  const r3 = await runCell({ code: 'await win("brave", "slack"); await shot(); await at(3, 20)', headed: true }, undefined, shots(h), 'bin');
   assert.equal(r3.isError, false, r3.text);
   assert.deepEqual(h.calls.find(c => c[0] === 'focus-window'), ['focus-window', '--window-id', 'w-3', '--headed']);
   // A negative coordinate stays one token: --xy=-90,30, as the binary requires.
@@ -223,7 +232,7 @@ test('noScreenshot skips the automatic post-action screenshot in exec cells', as
   assert.ok(!d.names().includes('screenshot'));
 });
 
-test('shot({ref}) inside exec crops to element bounds using W.bounds without extra list-windows', async () => {
+test('shot({ref}) inside exec crops to element bounds, counted from where the window is now', async () => {
   const calls: string[][] = [];
   const runner: Runner = async (_bin, args) => {
     calls.push(args);
@@ -246,7 +255,7 @@ test('shot({ref}) inside exec crops to element bounds using W.bounds without ext
   assert.equal(r.imageMimeType, 'image/png');
   // 200 + 2*10 = 220w, 100 + 2*10 = 120h -> scaled to maxWidth 110 -> 110x60
   assert.deepEqual(readPngDimensions(Buffer.from(r.image!, 'base64')), { width: 110, height: 60 });
-  assert.deepEqual(calls.map(c => c[0]), ['list-windows', 'screenshot', 'get']);
+  assert.deepEqual(calls.map(c => c[0]), ['list-windows', 'screenshot', 'get', 'list-windows']);
 });
 
 test('nonIntrusive in exec refuses focus-window and launch --activate while allowing semantic actions', async () => {

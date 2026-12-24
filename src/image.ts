@@ -55,10 +55,12 @@ export function normalizeRect(rect: Rect): Bounds | undefined {
   return { x: rect.x, y: rect.y, width, height };
 }
 
-/** Where a window screenshot starts inside the window: Windows gives windows invisible borders at the sides and below, and leaves them out of the image. */
-export function imageOrigin(window: { width: number; height: number }, image: { width: number; height: number }): { x: number; y: number } {
-  const x = Math.max(0, (window.width - image.width) / 2);
-  return { x, y: Math.max(0, window.height - image.height - x) };
+/** How a window screenshot lies over its window: pixels per unit of the window (more than 1 where the system captures more than one per point) and where it
+ * starts, since Windows gives windows invisible borders at the sides and below and leaves them out. Undefined when they do not fit: the window changed size. */
+export function overlay(window: { width: number; height: number }, image: { width: number; height: number }): { density: number; x: number; y: number } | undefined {
+  const density = Math.max(1, image.width / window.width);
+  const x = (window.width - image.width / density) / 2, y = window.height - image.height / density - x;
+  return x <= 32 && Math.abs(y) <= 32 ? { density, x, y: Math.max(0, y) } : undefined;
 }
 
 /** Validate screenshot options; returns an error message or undefined if valid. */
