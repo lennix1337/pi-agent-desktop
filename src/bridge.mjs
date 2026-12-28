@@ -25,17 +25,25 @@ function perform(exe, { args, png }, signal) {
   }).finally(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
 }
 
-/** The bridge: answers every request line of every connection, and leaves after a quiet while. A second copy cannot take the pipe and exits. */
+/**
+ * The bridge: answers every request line of every connection, and leaves after a quiet while. A second copy cannot take the pipe and exits.
+ * A connection is one call, a whole cell included, and there is one screen: the next one waits until the one before it has closed.
+ */
 function serve(id, exe) {
   const idle = setTimeout(() => process.exit(0), IDLE_MS);
+  let last = Promise.resolve();
   createServer(socket => {
     idle.refresh();
     const gone = new AbortController();
+    const turn = last;
+    last = new Promise(done => socket.on('close', () => turn.then(done)));
     socket.on('error', () => {}).on('close', () => gone.abort());
     createInterface({ input: socket }).on('line', async line => {
       let key, request;
       // A request cut by a lost connection is not one, and must not take the bridge away from the other callers.
       try { ({ key, ...request } = JSON.parse(line)); } catch { return; }
+      await turn;
+      if (gone.signal.aborted) return;
       const answer = await perform(exe, request, gone.signal).catch(error => ({ code: 1, stdout: '', stderr: error.message }));
       if (!socket.destroyed) socket.write(`${JSON.stringify({ key, ...answer })}\n`);
     });
