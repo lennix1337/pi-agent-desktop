@@ -4,14 +4,16 @@ import { Type } from 'typebox';
 import { COMMANDS, execute, type Result } from './cli.ts';
 import { runCell } from './exec.ts';
 import { remote } from './remote.ts';
+import { stopWatches, watchCell } from './watch.ts';
 
 /** Models reduce wider images anyway. at() maps the point back. */
 const REMOTE_SHOT = { maxWidth: 1568 };
 
 export default function extension(pi: ExtensionAPI) {
+  pi.on('session_shutdown', stopWatches);
   pi.registerTool({
     name: 'desktop', label: 'Desktop',
-    description: 'Native desktop apps (Windows/macOS/Linux) through vercel-labs/agent-desktop and the OS accessibility tree. Multi-step work: command "exec" with code, an async JS cell whose helpers are win(app, title?) (sets W), snap(), find(), click(ref), type(ref, text), keys(text), press(combo), at(x, y) (pixels of the last window screenshot), wheel(dy) (needs headed), shot(), sleep(ms), ad(command, ...args); values assigned without let/const persist between cells, and an acting cell returns a screenshot of W. One command: snapshot (--app X, -i for refs), click/type/press on an @ref, list-windows, screenshot... Observing commands change nothing; acting ones drive real apps the user may be using, so act only on what the task names. Default delivery is semantic and headless; headed: true moves the real cursor/keyboard and is required by physical input (mouse-*, drag, hover, double-click, wheel) and by keys to a window that is not in front. host runs all of it on another PC. Read the pi-agent-desktop skill first.',
+    description: 'Native desktop apps (Windows/macOS/Linux) through vercel-labs/agent-desktop and the OS accessibility tree. Multi-step work: command "exec" with code, an async JS cell whose helpers are win(app, title?) (sets W), snap(), find(), click(ref), type(ref, text), keys(text), press(combo), at(x, y) (pixels of the last window screenshot), wheel(dy) (needs headed), shot(), sleep(ms), ad(command, ...args); values assigned without let/const persist between cells, and an acting cell returns a screenshot of W. One command: snapshot (--app X, -i for refs), click/type/press on an @ref, list-windows, screenshot... Observing commands change nothing; acting ones drive real apps the user may be using, so act only on what the task names. Default delivery is semantic and headless; headed: true moves the real cursor/keyboard and is required by physical input (mouse-*, drag, hover, double-click, wheel) and by keys to a window that is not in front. host runs all of it on another PC. exec with watch repeats a reading cell in the background and wakes you when it returns something truthy (a window opened or closed, a text appeared). Read the pi-agent-desktop skill first.',
     parameters: Type.Object({
       command: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['exec', ...COMMANDS], description: 'exec (run code) or one agent-desktop subcommand; default status.' })),
       code: Type.Optional(Type.String({ maxLength: 65536, description: 'exec: body of an async JavaScript function using the helpers; return a value to see it.' })),
@@ -38,10 +40,21 @@ export default function extension(pi: ExtensionAPI) {
         quality: Type.Optional(Type.Number({ minimum: 1, maximum: 100, description: 'JPEG quality 1-100 (default 80).' })),
       }, { additionalProperties: false, description: 'Opt-in screenshot crop/resize/format options (for screenshot, verify, or exec).' })),
       timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 300, description: 'exec: seconds, default 30.' })),
+      watch: Type.Optional(Type.Object({
+        every: Type.Optional(Type.Number({ minimum: 2, maximum: 3600, description: 'Seconds between checks, default 10.' })),
+        minutes: Type.Optional(Type.Number({ minimum: 1, maximum: 1440, description: 'Give up after this long, default 60.' })),
+        label: Type.Optional(Type.String({ minLength: 1, maxLength: 80, description: 'What it waits for; the same label replaces a watch.' })),
+      }, { additionalProperties: false, description: 'exec: run code, which may only read, again and again in the background until it returns something truthy, then wake the agent.' })),
       offset: Type.Optional(Type.Integer({ minimum: 0, description: 'Character offset into a long result.' })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50000, description: 'Characters returned; default 12000.' })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal) {
+      if (params.watch) {
+        if (params.command !== 'exec' || params.offset !== undefined) throw new Error('watch goes with command "exec" and code, without offset.');
+        const wake = (content: string) => { void pi.sendMessage({ customType: 'desktop-watch', content, display: true }, { triggerTurn: true, deliverAs: 'steer' }); };
+        const r = await watchCell(params, wake, () => params.host ? remote(params.host) : {});
+        return { content: [{ type: 'text', text: r.text }], details: r.value, isError: r.isError };
+      }
       const cell = params.command === 'exec', there = params.host ? remote(params.host) : undefined;
       if (there && (cell || params.verify || params.command === 'screenshot')) params = { ...params, screenshot: { ...REMOTE_SHOT, ...params.screenshot } };
       let result: Result, note: string | undefined;

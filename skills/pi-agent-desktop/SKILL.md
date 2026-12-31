@@ -22,6 +22,15 @@ Values assigned without `let`/`const` persist to the next cell; `return` a value
 
 A long output is cut (default 12000 characters, `limit`), with `steps:` and `error:` right after the cut. An `exec` call with `offset` reads on in the stored output of the last cell and runs nothing, so nothing is clicked or typed twice; `code` may be left out. With no stored output, or with other code, it is refused, not run.
 
+## Waiting in the background
+
+`exec` with `watch: { every: 10, minutes: 60, label: "export" }` runs the cell now, then every 10 s without holding the turn, and wakes you with a message when it returns something truthy, when the time is up, or after 5 failed checks in a row. If it is already true, or the code fails, the first answer says so and nothing stays running.
+
+- It only reads: actions and screenshots are refused. Its variables are its own.
+- A window that opens: `return (await ad("list-windows")).some(w => w.title.includes("Export finished"))`. One that closes: the same with `!` in front. A text: `return (await find("--window-id", id, "--name", "100%")).matches?.length`; get `id` in a normal cell first and write it in the code.
+- Something that comes and goes between two checks is missed: watch for the state it leaves.
+- A watch ends with the session. When a log, a file or an API tells the same thing, follow that instead.
+
 ## Another PC
 
 Pass `host: "<SSH name>"` and the same call, cell or single command, acts on the screen of that Windows PC. It needs SSH without a password, Node.js and someone signed in there; the first call takes care of the rest. Put the steps of a task in one cell: a call costs about 0.25 s and a step inside a cell 0.06 s, plus what the command itself takes.
