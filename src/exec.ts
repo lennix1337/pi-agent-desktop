@@ -13,6 +13,8 @@ export interface CellParams {
   timeout?: number;
   offset?: number;
   limit?: number;
+  /** Set by a watch: its own variables, apart from those of the cells, and commands that only read. */
+  watching?: Context;
 }
 
 interface Win { id: string; app_name: string; title: string; bounds: { x: number; y: number; width: number; height: number }; is_focused?: boolean; minimized?: boolean }
@@ -54,8 +56,8 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
   if (p.offset) return readOn(p, p.offset);
   if (!p.code?.trim()) return refused('exec needs code: the body of an async JavaScript function.');
   const host = p.host ?? '';
-  const context = contexts.get(host) ?? createContext({});
-  contexts.set(host, context);
+  const context = p.watching ?? contexts.get(host) ?? createContext({});
+  if (!p.watching) contexts.set(host, context);
   const ctx = context as Record<string, unknown>;
   const seconds = Math.min(Math.max(p.timeout ?? 30, 1), 300);
   const deadline = Date.now() + seconds * 1000;
@@ -75,6 +77,8 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
     if (closed) throw new CellError('this cell already ended; its later desktop calls are refused');
     if (signal?.aborted || Date.now() > deadline) throw new CellError(`cell stopped (timeout ${seconds}s or abort) before ${command}`);
     const observe = OBSERVE.has(command);
+    // A screenshot is left out too: it would move what at() reads a point from.
+    if (p.watching && (!observe || command === 'screenshot')) throw new CellError(`${command} refused, not run: a watch only reads, without screenshots. Act when it tells you`);
     const strArgs = args.map(String);
     const params: Params = { command, host: p.host, args: strArgs, headed: observe ? undefined : p.headed, nonIntrusive: p.nonIntrusive, limit: Number.MAX_SAFE_INTEGER, ...extra };
     const planned = plan(params);
@@ -184,10 +188,11 @@ export async function runCell(p: CellParams, signal?: AbortSignal, runner: Runne
   }
   const lines = [...logs];
   if (ret !== undefined) lines.push(`=> ${show(ret)}`);
-  last = { code: p.code, output: lines.join('\n') };
+  const output = lines.join('\n');
+  if (!p.watching) last = { code: p.code, output };
   // Only the output is cut when it is long. The steps and the error follow the cut, so the first page always
   // says what ran and what failed.
-  const paged = lines.length ? [page(last.output, 0, p.limit, READS_ON)] : [];
+  const paged = lines.length ? [page(output, 0, p.limit, READS_ON)] : [];
   const summary: string[] = [];
   if (steps.length) summary.push(`steps: ${steps.join(' · ')}`);
   if (error) summary.push(`error: ${error}`);

@@ -28,6 +28,8 @@ Pi gets one **`desktop` tool** and a **`pi-agent-desktop` skill** that teaches t
 3. Act on a ref: `click`, `set-value`, `type`, `press`, `launch`, `close-app`...
 4. Verify with `get` or a fresh `snapshot`; `screenshot` attaches a PNG when the tree is not enough.
 
+With **`watch`**, a cell that only reads runs again and again in the background and wakes the agent when a window opens or closes, a text appears, or anything else it checks comes true.
+
 With **`host`**, the same tool acts on the screen of a Windows PC reached by SSH, for a Pi that lives on a server. See [Another PC](#another-pc).
 
 Several steps go in one call as a **cell** (`command: "exec"`, `code`): async JavaScript with `win`, `snap`, `click`, `type`, `keys`, `press`, `at`, `wheel`, `shot` and `ad` helpers, values kept between cells, the same allow-list and `headed` rule per step, a stop at the first failed step, and a screenshot of the window after any action. A long output is cut with its steps and error kept on the first page, and `offset` reads the rest of it without running the cell again. It is the desktop counterpart of browser_harness's `exec`.
